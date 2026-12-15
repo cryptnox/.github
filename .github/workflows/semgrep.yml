@@ -1,0 +1,48 @@
+name: Semgrep
+
+# Reusable workflow. The caller provides the triggers and grants the
+# permissions listed on the job. Findings go to code scanning and do not
+# fail the job.
+
+on:
+  workflow_call:
+    inputs:
+      rules-file:
+        description: Path to a rules file in the calling repository, scanned in addition to the registry rulesets. Empty for none.
+        type: string
+        default: ""
+
+jobs:
+  semgrep:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    container:
+      image: semgrep/semgrep:1.188.0@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # The checkout is owned by the runner user, git in the container runs as root
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Scan
+        env:
+          RULES_FILE: ${{ inputs.rules-file }}
+        run: |
+          set -- --config=p/python --config=p/security-audit --config=p/owasp-top-ten
+          if [ -n "$RULES_FILE" ]; then
+            set -- "$@" "--config=$RULES_FILE"
+          fi
+          semgrep scan "$@" --metrics=off --sarif-output=semgrep.sarif
+
+      - name: Upload the SARIF report
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
