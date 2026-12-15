@@ -1,0 +1,60 @@
+name: Dependency licenses
+
+# Reusable workflow. The caller provides the triggers and grants the
+# permissions listed on the job. Runs the calling repository's
+# .github/scripts/check_licenses.py against a clean install of the package.
+
+on:
+  workflow_call:
+    inputs:
+      matrix:
+        description: JSON strategy matrix of os and python-version entries.
+        type: string
+        default: '{"include": [{"os": "ubuntu-latest", "python-version": "3.12"}]}'
+
+jobs:
+  licenses:
+    name: Dependency licenses (${{ matrix.os }}, ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # pyscard has no Linux wheel and builds from source
+      - name: Install build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential swig libpcsclite-dev
+
+      # Clean venv: the check sees only what the package pulls in
+      - name: Create a clean environment
+        run: |
+          python -m venv ../license-check
+          if [ -d ../license-check/Scripts ]; then
+            echo "CHECK_PYTHON=../license-check/Scripts/python" >> "$GITHUB_ENV"
+          else
+            echo "CHECK_PYTHON=../license-check/bin/python" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install the package
+        run: |
+          "$CHECK_PYTHON" -m pip install --upgrade pip
+          "$CHECK_PYTHON" -m pip install .
+
+      - name: Check dependency licenses
+        run: '"$CHECK_PYTHON" .github/scripts/check_licenses.py'

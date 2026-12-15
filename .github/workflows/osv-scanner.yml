@@ -1,0 +1,107 @@
+name: OSV dependency scan
+
+# Reusable workflow. The caller provides the triggers and grants the
+# permissions listed on the job. The dependency set is resolved with pip and
+# frozen, so transitive dependencies are scanned at the versions an install
+# produces. Findings go to code scanning and do not fail the job.
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        description: Python version used to resolve the dependency set.
+        type: string
+        default: "3.12"
+      pip-install-args:
+        description: Arguments to pip install that produce the dependency set, split on whitespace and not quoted, for example -r requirements.txt or -e .[dev].
+        type: string
+        required: true
+      lockfiles:
+        description: Requirement files to scan as written, whitespace separated, for packages the resolved set leaves out, such as those behind a platform marker.
+        type: string
+        default: ""
+
+jobs:
+  osv-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up Python ${{ inputs.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      # pyscard has no Linux wheel and builds from source
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential swig libpcsclite-dev
+
+      - name: Resolve the dependency set
+        env:
+          PIP_INSTALL_ARGS: ${{ inputs.pip-install-args }}
+        run: |
+          # set -f: ".[dev]" is a glob pattern to the shell
+          set -f
+          python -m venv "$RUNNER_TEMP/osv"
+          "$RUNNER_TEMP/osv/bin/python" -m pip install --quiet --upgrade pip
+          "$RUNNER_TEMP/osv/bin/python" -m pip install --quiet $PIP_INSTALL_ARGS
+          mkdir -p .osv
+          "$RUNNER_TEMP/osv/bin/python" -m pip freeze --all --exclude-editable | sort > .osv/requirements.txt
+          test -s .osv/requirements.txt
+          echo "$(wc -l < .osv/requirements.txt) packages in the resolved set"
+
+      # --no-resolve: the scanner would otherwise resolve the frozen set again
+      - name: Collect the scanner arguments
+        id: args
+        env:
+          LOCKFILES: ${{ inputs.lockfiles }}
+        run: |
+          {
+            echo 'list<<END'
+            echo '--no-resolve'
+            echo '--lockfile=.osv/requirements.txt'
+            for f in $LOCKFILES; do echo "--lockfile=$f"; done
+            echo 'END'
+          } >> "$GITHUB_OUTPUT"
+
+      # One output format per run: text for the log, SARIF for code scanning
+      - name: Scan
+        id: scan
+        continue-on-error: true
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932  # v2.7.1
+        with:
+          scan-args: ${{ steps.args.outputs.list }}
+
+      - name: Write the SARIF report
+        continue-on-error: true
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932  # v2.7.1
+        with:
+          scan-args: |-
+            ${{ steps.args.outputs.list }}
+            --format=sarif
+            --output-file=results.sarif
+
+      - name: Upload the SARIF report
+        if: always() && hashFiles('results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
+        with:
+          sarif_file: results.sarif
+          category: osv-scanner
+
+      - name: Fail when the scanner wrote no report
+        if: always() && hashFiles('results.sarif') == ''
+        run: |
+          echo "::error::OSV-Scanner produced no SARIF report; see the Scan step output."
+          exit 1
+
+      - name: Report
+        if: steps.scan.outcome == 'failure'
+        run: echo "::warning::OSV-Scanner exited non-zero. Findings are under Security > Code scanning, category osv-scanner; errors are in the Scan step output."
